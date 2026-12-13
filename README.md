@@ -42,11 +42,6 @@ use.
 | `0xD1AC` ShutterCounter | older EOS (DIGIC 4/5 era) | exact |
 | `0xD167` ShutterReleaseCounter | newer EOS (250D, 850D, 90D, EOS R series, …) | rounded **up to the next 1000** |
 
-For a rounded counter the true value lies in `[N-999, N]`. An exact number on
-those bodies is only available from Canon's service software (service center).
-(The factory service-script SD-card method works on EOS R bodies but **not** on
-the 250D — tested.)
-
 ## For technical users: Python CLI
 
 Requires Windows 10/11, Python 3.10+ (tested on 3.14), `pip install comtypes`.
