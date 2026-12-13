@@ -50,6 +50,7 @@ STR = {
         "raw": "Raw counters",
         "error": "ERROR",
         "note": "Note",
+        "warning": "WARNING: event mode was not restored",
         "done": "Done.",
     },
     "ru": {
@@ -70,6 +71,7 @@ STR = {
         "raw": "Сырые счётчики",
         "error": "ОШИБКА",
         "note": "Примечание",
+        "warning": "ПРЕДУПРЕЖДЕНИЕ: режим событий не восстановлен",
         "done": "Готово.",
     },
 }
@@ -79,20 +81,24 @@ def format_report(r, t):
     lines = []
     if "error" in r:
         lines.append(f"{t['error']}: {r['error']}")
-        return "\n".join(lines)
-    lines.append(f"{t['model']}: {r.get('model')}  ({t['firmware']}: {r.get('firmware')})")
-    if r.get("source") == "0xD1AC":
-        lines.append(f"{t['total_exact']}: {r['total']}")
-    elif r.get("source") == "0xD167":
-        total, mech = r.get("total"), r.get("mechanical")
-        if r.get("precision") == "thousands":
-            lines.append(f"{t['total']}: {total}  ({t['range'].format(lo=total - 999, hi=total)})")
-            if mech is not None:
-                lines.append(f"{t['mech']}: {mech}  ({t['range'].format(lo=mech - 999, hi=mech)})")
-        else:
-            lines.append(f"{t['raw']}: {r.get('raw_words')}")
     else:
-        lines.append(json.dumps(r, ensure_ascii=False))
+        lines.append(f"{t['model']}: {r.get('model')}  ({t['firmware']}: {r.get('firmware')})")
+        if r.get("source") == "0xD1AC":
+            lines.append(f"{t['total_exact']}: {r['total']}")
+        elif r.get("source") == "0xD167":
+            total, mech = r.get("total"), r.get("mechanical")
+            if r.get("precision") == "thousands":
+                total_lo, total_hi = core.rounded_range(total)
+                lines.append(f"{t['total']}: {total}  ({t['range'].format(lo=total_lo, hi=total_hi)})")
+                if mech is not None:
+                    mech_lo, mech_hi = core.rounded_range(mech)
+                    lines.append(f"{t['mech']}: {mech}  ({t['range'].format(lo=mech_lo, hi=mech_hi)})")
+            else:
+                lines.append(f"{t['raw']}: {r.get('raw_words')}")
+        else:
+            lines.append(json.dumps(r, ensure_ascii=False))
+    if r.get("event_mode_restore_error"):
+        lines.append(f"{t['warning']}: {r['event_mode_restore_error']}")
     return "\n".join(lines)
 
 

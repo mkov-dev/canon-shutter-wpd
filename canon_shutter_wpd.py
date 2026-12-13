@@ -118,7 +118,10 @@ def new_values():
 
 def co_task_mem_free(ptr):
     if ptr:
-        ctypes.windll.ole32.CoTaskMemFree(ptr)
+        free = ctypes.windll.ole32.CoTaskMemFree
+        free.argtypes = [c_void_p]
+        free.restype = None
+        free(ptr)
 
 
 class WpdError(Exception):
@@ -210,7 +213,7 @@ class Session:
     def send(self, name, code, op_params=(), data_in=False):
         try:
             reply = self._execute(code, op_params, data_in)
-        except comtypes.COMError as e:
+        except (comtypes.COMError, WpdError) as e:
             # Some driver builds refuse MTP-extension commands on a read-only
             # handle; reopen once with read|write and resend. This is only the
             # WPD handle mask — no data-out phase is ever sent to the camera.
@@ -233,11 +236,11 @@ class Session:
         started = self._command(K_EXEC_DATA_READ, lambda p: self._fill_op(p, code, op_params))
         context = started.GetStringValue(byref(K_TRANSFER_CONTEXT))
         total = started.GetUnsignedIntegerValue(byref(K_TOTAL_SIZE))
-        if total > MAX_REPLY:
-            raise WpdError(0x8007000D)
         data = b""
         read_err = None
         try:
+            if total > MAX_REPLY:
+                raise WpdError(0x8007000D)
             data = self._read_all(context, total)
         except Exception as e:
             read_err = e
@@ -276,13 +279,10 @@ def _parse_di(d, compact):
     def arr16():
         return [u16() for _ in range(u32())]
 
-    def arr_fmt():
-        return [u16() if compact else u32() for _ in range(u32())]
-
     def s(n=None):
         nonlocal o
         if n is None:
-            n = u8() if compact else u16()
+            n = u8()
         txt = d[o:o + 2 * n].decode("utf-16-le").rstrip("\0")
         o += 2 * n
         return txt
@@ -291,13 +291,13 @@ def _parse_di(d, compact):
     info["standard_version"] = u16()
     info["vendor_ext_id"] = u32()
     info["vendor_ext_version"] = u16()
-    info["vendor_ext_desc"] = s(u16())
+    info["vendor_ext_desc"] = s(u16()) if compact else s()
     info["functional_mode"] = u8() if compact else u16()
     info["operations"] = arr16()
     info["events"] = arr16()
     info["device_props"] = arr16()
-    info["capture_formats"] = arr_fmt()
-    info["image_formats"] = arr_fmt()
+    info["capture_formats"] = arr16()
+    info["image_formats"] = arr16()
     info["manufacturer"] = s()
     info["model"] = s()
     info["device_version"] = s()
@@ -338,6 +338,10 @@ def words(value):
     return [w[0] for w in struct.iter_unpack("<I", value[:len(value) // 4 * 4])]
 
 
+def rounded_range(value):
+    return (0, 0) if value == 0 else (value - 999, value)
+
+
 def interpret(values):
     for code, value in reversed(values):
         if code == PROP_SHUTTER_COUNTER:
@@ -348,7 +352,7 @@ def interpret(values):
     for code, value in reversed(values):
         if code == PROP_SHUTTER_RELEASE_COUNTER:
             w = words(value)
-            if len(w) >= 4 and w[0] == len(value):
+            if len(w) >= 4 and w[0] == len(value) and w[1] == 1:
                 precision = "thousands" if w[2] % 1000 == 0 and w[3] % 1000 == 0 else "unverified"
                 # EOS R5 layout is [16,1,mechanical,total]; the 250D sends the
                 # larger counter first. Total >= mechanical always holds, so
@@ -373,13 +377,53 @@ def list_canon_devices():
     vtbl = cast(cast(mgr, POINTER(c_void_p))[0], POINTER(c_void_p))
     get_devices = WINFUNCTYPE(ctypes.HRESULT, c_void_p, POINTER(c_wchar_p), POINTER(c_ulong))(vtbl[3])
     count = c_ulong(0)
-    get_devices(mgr, None, byref(count))
+    hr = get_devices(mgr, None, byref(count))
+    if hr != 0:
+        raise WpdError(hr)
     if count.value == 0:
         return []
     arr = (c_wchar_p * count.value)()
+    raw = cast(arr, POINTER(c_void_p))
     got = c_ulong(count.value)
-    get_devices(mgr, arr, byref(got))
-    return [arr[i] for i in range(got.value) if arr[i] and "vid_04a9" in arr[i].lower()]
+    try:
+        hr = get_devices(mgr, arr, byref(got))
+        if hr != 0:
+            raise WpdError(hr)
+        devices = [ctypes.wstring_at(raw[i]) for i in range(min(got.value, count.value)) if raw[i]]
+    finally:
+        for i in range(count.value):
+            co_task_mem_free(raw[i])
+    return [d for d in devices if "vid_04a9" in d.lower()]
+
+
+def _event_values(s, ops, report):
+    values = []
+    try:
+        rc, _ = s.send("EOS_SetEventMode(1)", OP_EOS_SET_EVENT_MODE, [1])
+        if rc == RC_OK:
+            rc, data = s.send("EOS_GetEvent", OP_EOS_GET_EVENT, data_in=True)
+            if rc == RC_OK:
+                values = event_prop_values(data)
+            have = any(c in (PROP_SHUTTER_COUNTER, PROP_SHUTTER_RELEASE_COUNTER) for c, _ in values)
+            # Only ever request 0xD167. Requesting 0xD1AC on a body that
+            # does not publish it (e.g. EOS 250D) HANGS the camera's PTP
+            # stack until a power cycle. Bodies with an exact counter
+            # publish 0xD1AC spontaneously in the first GetEvent.
+            if not have and OP_EOS_REQUEST_PROP in ops:
+                s.send("EOS_RequestDevicePropValue(0xD167)", OP_EOS_REQUEST_PROP,
+                       [PROP_SHUTTER_RELEASE_COUNTER])
+                rc, data = s.send("EOS_GetEvent", OP_EOS_GET_EVENT, data_in=True)
+                if rc == RC_OK:
+                    values += event_prop_values(data)
+    finally:
+        try:
+            rc, _ = s.send("EOS_SetEventMode(0)", OP_EOS_SET_EVENT_MODE, [0])
+            if rc != RC_OK:
+                report["event_mode_restore_error"] = f"EOS_SetEventMode(0) returned 0x{rc:04X}"
+        except Exception as e:
+            report["event_mode_restore_error"] = str(e)
+    report["event_props_seen"] = sorted({f"0x{c:04X}" for c, _ in values})
+    return values
 
 
 def read_camera(pnp_id):
@@ -403,30 +447,7 @@ def read_camera(pnp_id):
             return report
         if OP_EOS_GET_DEVICE_INFO_EX in ops:
             s.send("EOS_GetDeviceInfoEx", OP_EOS_GET_DEVICE_INFO_EX, data_in=True)
-        values = []
-        rc, _ = s.send("EOS_SetEventMode(1)", OP_EOS_SET_EVENT_MODE, [1])
-        try:
-            if rc == RC_OK:
-                rc, data = s.send("EOS_GetEvent", OP_EOS_GET_EVENT, data_in=True)
-                if rc == RC_OK:
-                    values = event_prop_values(data)
-                have = any(c in (PROP_SHUTTER_COUNTER, PROP_SHUTTER_RELEASE_COUNTER) for c, _ in values)
-                # Only ever request 0xD167. Requesting 0xD1AC on a body that
-                # does not publish it (e.g. EOS 250D) HANGS the camera's PTP
-                # stack until a power cycle. Bodies with an exact counter
-                # publish 0xD1AC spontaneously in the first GetEvent.
-                if not have and OP_EOS_REQUEST_PROP in ops:
-                    s.send("EOS_RequestDevicePropValue(0xD167)", OP_EOS_REQUEST_PROP,
-                           [PROP_SHUTTER_RELEASE_COUNTER])
-                    rc, data = s.send("EOS_GetEvent", OP_EOS_GET_EVENT, data_in=True)
-                    if rc == RC_OK:
-                        values += event_prop_values(data)
-        finally:
-            try:
-                s.send("EOS_SetEventMode(0)", OP_EOS_SET_EVENT_MODE, [0])
-            except Exception as e:
-                report["event_mode_restore_error"] = str(e)
-        report["event_props_seen"] = sorted({f"0x{c:04X}" for c, _ in values})
+        values = _event_values(s, ops, report)
         reading = interpret(values)
         if reading:
             report.update(reading)
@@ -441,46 +462,53 @@ def read_camera(pnp_id):
 def print_summary(r):
     if "error" in r:
         print(f"  ERROR: {r['error']}")
-        return
-    print(f"  Model:      {r.get('model')}  (firmware {r.get('firmware')})")
-    src = r.get("source")
-    if src == "0xD1AC":
-        print(f"  Shutter count (exact): {r['total']}")
-    elif src == "0xD167":
-        t, m = r.get("total"), r.get("mechanical")
-        if r.get("precision") == "thousands":
-            print(f"  Total releases:      {t}  (true value {t - 999}-{t}, rounded up to 1000)")
-            if m is not None:
-                print(f"  Mechanical shutter:  {m}  (true value {m - 999}-{m}, rounded up to 1000)")
-        else:
-            print(f"  Counters (unverified layout): total={t} mechanical={m} raw={r.get('raw_words')}")
-        if r.get("note"):
-            print(f"  Note: {r['note']}")
     else:
-        print(f"  No counter found. Raw report: {json.dumps(r)}")
+        print(f"  Model:      {r.get('model')}  (firmware {r.get('firmware')})")
+        src = r.get("source")
+        if src == "0xD1AC":
+            print(f"  Shutter count (exact): {r['total']}")
+        elif src == "0xD167":
+            t, m = r.get("total"), r.get("mechanical")
+            if r.get("precision") == "thousands":
+                t_lo, t_hi = rounded_range(t)
+                print(f"  Total releases:      {t}  (true value {t_lo}-{t_hi}, rounded up to 1000)")
+                if m is not None:
+                    m_lo, m_hi = rounded_range(m)
+                    print(f"  Mechanical shutter:  {m}  (true value {m_lo}-{m_hi}, rounded up to 1000)")
+            else:
+                print(f"  Counters (unverified layout): total={t} mechanical={m} raw={r.get('raw_words')}")
+            if r.get("note"):
+                print(f"  Note: {r['note']}")
+        else:
+            print(f"  No counter found. Raw report: {json.dumps(r)}")
+    if r.get("event_mode_restore_error"):
+        print(f"  WARNING: event mode was not restored: {r['event_mode_restore_error']}")
 
 
 def self_test():
     def s_utf16(t):
         u = t.encode("utf-16-le") + b"\0\0"
-        return struct.pack("<H", len(u) // 2) + u
+        return bytes([len(u) // 2]) + u
+
+    def arr16(values):
+        return struct.pack("<I", len(values)) + b"".join(struct.pack("<H", v) for v in values)
 
     ops = [0x1001, 0x9108, 0x9115, 0x9116, 0x9127]
-    std = struct.pack("<HIHHH", 100, 11, 100, 0, 0)
-    std += struct.pack("<I", len(ops)) + b"".join(struct.pack("<H", o) for o in ops)
-    for _ in range(4):
-        std += struct.pack("<I", 0)
+    std = struct.pack("<HIH", 100, 11, 100) + s_utf16("Canon extension") + struct.pack("<H", 0)
+    std += arr16(ops) + arr16([]) + arr16([0xD167])
+    std += arr16([0x3801]) + arr16([0x3001, 0x3801])
     for t in ["Canon Inc.", "Canon EOS 5D Mark III", "3-1.3.3", "000000000000"]:
         std += s_utf16(t)
     info = parse_device_info(std)
     assert info["model"] == "Canon EOS 5D Mark III" and 0x9115 in info["operations"]
+    assert info["capture_formats"] == [0x3801] and info["image_formats"] == [0x3001, 0x3801]
 
     compact = struct.pack("<HIHH", 100, 6, 100, 0) + b"\0"
-    compact += struct.pack("<I", len(ops)) + b"".join(struct.pack("<H", o) for o in ops)
+    compact += arr16(ops)
     for _ in range(2):  # events, device props (empty)
-        compact += struct.pack("<I", 0)
+        compact += arr16([])
     for arr in ([0x3801], [0x3001, 0x3801, 0xB103]):
-        compact += struct.pack("<I", len(arr)) + b"".join(struct.pack("<H", x) for x in arr)
+        compact += arr16(arr)
     for t in ["Canon.Inc", "Canon EOS 250D", "3-1.0.3", "0" * 32]:
         compact += bytes([len(t) + 1]) + t.encode("utf-16-le") + b"\0\0"
     info = parse_device_info(compact)
@@ -500,17 +528,57 @@ def self_test():
     r = interpret(event_prop_values(rec(0xC189, 0xD167, val) + struct.pack("<II", 8, 0)))
     assert (r["total"], r["mechanical"]) == (23000, 22000) and "note" in r
 
+    val = b"".join(struct.pack("<I", x) for x in [16, 2, 23000, 22000])
+    r = interpret(event_prop_values(rec(0xC189, 0xD167, val) + struct.pack("<II", 8, 0)))
+    assert r["total"] is None and r["reason"] == "unfamiliar counter layout"
+
     ev = rec(0xC189, 0xD1AC, struct.pack("<I", 95595)) + struct.pack("<II", 8, 0)
     r = interpret(event_prop_values(ev))
     assert r["total"] == 95595 and r["precision"] == "exact"
-    print("self-test OK (DeviceInfo both layouts, GetEvent parsing, R5/250D/exact counters)")
+    assert rounded_range(0) == (0, 0) and rounded_range(45000) == (44001, 45000)
+
+    class FakeSession:
+        def __init__(self, on_error=False, restore_rc=RC_OK):
+            self.on_error = on_error
+            self.restore_rc = restore_rc
+            self.sent = []
+
+        def send(self, name, code, op_params=(), data_in=False):
+            self.sent.append(name)
+            if name == "EOS_SetEventMode(1)":
+                if self.on_error:
+                    raise RuntimeError("reply lost")
+                return RC_OK, b""
+            if name == "EOS_GetEvent":
+                return RC_OK, ev
+            if name == "EOS_SetEventMode(0)":
+                return self.restore_rc, b""
+            raise AssertionError(f"unexpected operation: {name}")
+
+    fake = FakeSession(on_error=True)
+    report = {}
+    try:
+        _event_values(fake, ops, report)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("lost SetEventMode(1) reply did not propagate")
+    assert fake.sent == ["EOS_SetEventMode(1)", "EOS_SetEventMode(0)"]
+
+    fake = FakeSession(restore_rc=0x2019)
+    report = {}
+    values = _event_values(fake, ops, report)
+    assert interpret(values)["total"] == 95595
+    assert fake.sent == ["EOS_SetEventMode(1)", "EOS_GetEvent", "EOS_SetEventMode(0)"]
+    assert "0x2019" in report["event_mode_restore_error"]
+    print("self-test OK (PTP/WPD layouts, events, counters, zero ranges, event-mode restoration)")
 
 
 def main():
     ap = argparse.ArgumentParser(description="Read Canon EOS shutter counters over USB via Windows WPD (read-only).")
     ap.add_argument("--json", metavar="PATH", help="save the full JSON report to PATH")
     ap.add_argument("--list", action="store_true", help="list connected Canon WPD devices and exit")
-    ap.add_argument("--self-test", action="store_true", help="run parser self-tests (no camera needed)")
+    ap.add_argument("--self-test", action="store_true", help="run parser and event-session self-tests (no camera needed)")
     args = ap.parse_args()
 
     if args.self_test:

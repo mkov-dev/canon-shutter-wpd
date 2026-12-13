@@ -51,7 +51,7 @@ Must run under **Windows Python**, not WSL.
 python canon_shutter_wpd.py                 # read all connected Canon cameras
 python canon_shutter_wpd.py --json out.json # also save a full JSON report
 python canon_shutter_wpd.py --list          # list Canon WPD devices
-python canon_shutter_wpd.py --self-test     # parser self-tests, no camera needed
+python canon_shutter_wpd.py --self-test     # parser/event-session self-tests, no camera needed
 ```
 
 The JSON report contains the model, firmware, raw counter words, every PTP
